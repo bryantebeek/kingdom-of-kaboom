@@ -18,6 +18,8 @@
     box-shadow: 0 10px 30px rgba(0, 0, 0, .5), inset 0 0 0 1px rgba(255, 220, 150, .18), inset 0 0 24px rgba(0, 0, 0, .5); }
 
   #board { position: fixed; top: 20px; right: 20px; width: 300px; padding: 12px 12px 10px; }
+  #board:has(.ping) { width: 356px; }
+  .ping { flex: 0 0 46px; text-align: right; white-space: nowrap; color: #cdb68c; font-size: 14px; font-variant-numeric: tabular-nums; }
   #board h3, #party h3 { margin: 0 4px 8px; padding-bottom: 8px; border-bottom: 1px solid rgba(232, 193, 112, .3); font: 700 14px 'Cinzel'; letter-spacing: .16em;
     color: var(--gold); display: flex; justify-content: space-between; text-shadow: 0 2px 0 #000; }
   #board h3 span:last-child { letter-spacing: .04em; white-space: nowrap; }
@@ -261,7 +263,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
-import { Game, botThink, PODIUM } from './game.js';
+import { Room, Motion, broadcast, expand } from './net.js';
+import { Game, PODIUM } from './game.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
@@ -1207,28 +1210,52 @@ function sync(map, list, key, make, update) {
 const walls = new Map(), crates = new Map(), players = new Map(), bombs = new Map(), flames = new Map(), items = new Map();
 const tmpV = new THREE.Vector3();
 const DIRV = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
-let grid = '', bombTiles = new Set(), bodies = new Set();
+const motion = new Motion();
 // Death_A falls backwards: face so the tile behind is open floor, not a wall or crate.
 function fallFacing(x, y, yaw) {
   const tx = Math.round(x), ty = Math.round(y);
-  const opts = Object.values(DIRV).map(([dx, dy]) => ({ yaw: Math.atan2(dx, dy), free: grid[(ty - dy) * W + tx - dx] === '.' }));
+  const opts = Object.values(DIRV).map(([dx, dy]) => ({ yaw: Math.atan2(dx, dy), free: lastSnap.grid[(ty - dy) * W + tx - dx] === '.' }));
   const keep = opts.find(o => o.free && Math.abs(Math.atan2(Math.sin(o.yaw - yaw), Math.cos(o.yaw - yaw))) < .1);
   return (keep ?? opts.find(o => o.free))?.yaw ?? yaw;
 }
-const walkable = (x, y) => grid[y * W + x] === '.' && !bombTiles.has(y * W + x) && !bodies.has(y * W + x);
-let gen = 0, myId, joined = false, round, lastMsg = '', shake = 0, time = 0, hudHtml = '';
+let gen = 0, myId, joined = false, round, lastMsg = '', shake = 0, time = 0, hudKey = '', pingCells = [];
 let wasLobby = false, stage = null, stageN = 0, hostCtl = null; // hostCtl: what the host's buttons do, when this tab runs the game
 const bomber = id => [...players.values()].find(g => g.userData.id === id);
 const col = c => (/^#[0-9a-f]{3,8}$/i.test(c) ? c : '#888'); // colors come from the host: never let one break out of a style
 const near = (x, z) => { const g = bomber(myId); return g?.visible ? Math.max(0, 1 - Math.hypot(g.position.x - x, g.position.z - z) / 6) : 0; };
 const mark = (sel, key, v) => document.querySelectorAll(`${sel} button`).forEach(b => b.classList.toggle('on', +b.dataset[key] === v));
 
+// Match by tile so confirmation keeps the preview's mesh and pop-in animation.
+function syncBombs() {
+  sync(bombs, motion.visibleBombs(), b => b.y * W + b.x, makeBomb, (g, b) => {
+    if (b.id != null) g.userData.t = b.t;
+  });
+}
+
+function syncArena(s) {
+  sync(walls, [...s.grid].flatMap((c, i) => {
+    const x = i % W, y = Math.floor(i / W);
+    return c === '#' && x > 0 && y > 0 && x < W - 1 && y < H - 1 ? [i] : [];
+  }), i => `${gen}:${i}`, i => {
+    const x = i % W, z = Math.floor(i / W), m = add(new THREE.Mesh(pillarGeo, pillarMat), x, -.52, z); // hidden under the floor
+    m.userData.rise = time + Math.hypot(x - CX, z - CZ) * .03;
+    return m;
+  });
+  sync(crates, [...s.grid].flatMap((c, i) => (c === '+' ? [i] : [])), i => `${gen}:${i}`, i => {
+    const x = i % W, z = Math.floor(i / W), m = add(new THREE.Mesh(crateGeo, crateMat), x, .45, z);
+    m.rotation.y = Math.floor(rnd(0, 4)) * Math.PI / 2;
+    m.scale.setScalar(.001);
+    m.userData.born = time + Math.hypot(x - CX, z - CZ) * .04;
+    return m;
+  });
+}
+
 function apply(s) {
+  const gridChanged = lastSnap?.grid !== s.grid;
   lastSnap = s;
-  grid = s.grid;
-  bombTiles = new Set(s.bombs.map(b => b.y * W + b.x));
-  bodies = new Set(s.players.filter(p => p.alive).map(p => Math.round(p.y) * W + Math.round(p.x))); // characters block each other too
-  if (s.round !== round || (wasLobby && !s.lobby)) { // a new round, or the host sounded the horn
+  motion.sync(s, myId, performance.now());
+  const newRound = s.round !== round || (wasLobby && !s.lobby);
+  if (newRound) { // a new round, or the host sounded the horn
     if (round !== undefined && !s.lobby) {
       banner(`Round ${s.round}`, 'PREPARE FOR BATTLE');
       setTimeout(() => { banner('Fight!'); sfx.fight(); }, 1100);
@@ -1248,25 +1275,11 @@ function apply(s) {
     mark('#firstTo', 't', s.firstTo);
   }
   heroUI();
-  sync(walls, [...s.grid].flatMap((c, i) => {
-    const x = i % W, y = Math.floor(i / W);
-    return c === '#' && x > 0 && y > 0 && x < W - 1 && y < H - 1 ? [i] : [];
-  }), i => `${gen}:${i}`, i => {
-    const x = i % W, z = Math.floor(i / W), m = add(new THREE.Mesh(pillarGeo, pillarMat), x, -.52, z); // hidden under the floor
-    m.userData.rise = time + Math.hypot(x - CX, z - CZ) * .03;
-    return m;
-  });
-  sync(crates, [...s.grid].flatMap((c, i) => (c === '+' ? [i] : [])), i => `${gen}:${i}`, i => {
-    const x = i % W, z = Math.floor(i / W), m = add(new THREE.Mesh(crateGeo, crateMat), x, .45, z);
-    m.rotation.y = Math.floor(rnd(0, 4)) * Math.PI / 2;
-    m.scale.setScalar(.001);
-    m.userData.born = time + Math.hypot(x - CX, z - CZ) * .04;
-    return m;
-  });
+  if (newRound || gridChanged) syncArena(s);
   const slot = new Map(s.players.map((p, i) => [p.id, i]));
   sync(players, s.players, p => `${p.id}:${p.look}`, makeBomber, (g, p) => { // a new hero is a new model
     const u = g.userData;
-    Object.assign(u, { tx: p.x, ty: p.y, delay: p.delay, m: p.m, d: p.d, recv: time });
+    u.player = p;
     if (u.alive && !p.alive) {
       u.die = 0; u.yawT = fallFacing(p.x, p.y, u.yaw); deathFx(g.position, p.color);
       if (p.id === myId) rumble(1, 1, 450);
@@ -1279,7 +1292,7 @@ function apply(s) {
     }
     if (!p.alive && u.die < 0) g.visible = false;
     u.alive = p.alive;
-    if (s.lobby) Object.assign(u, { yawT: 0, d: null, cheer: false }); // face the camera in the line-up
+    if (s.lobby) Object.assign(u, { yawT: 0, cheer: false }); // face the camera in the line-up
     u.tag.position.y = s.lobby && slot.get(p.id) % 2 ? 1.92 : 1.6; // stagger name tags so neighbours don't overlap
   });
   if (s.podium && !podium.visible) PODIUM.forEach(([x, z], i) => sparks(x, PODIUM_H[i] + .3, z, 40, hdr(PODIUM_C[i], 4).toArray(), 5));
@@ -1288,9 +1301,9 @@ function apply(s) {
     const u = g.userData, i = s.podium?.indexOf(u.id) ?? -1;
     if (i < 0) { u.lift = 0; continue; }
     if (!u.lift) { g.position.set(PODIUM[i][0], 0, PODIUM[i][1]); u.drop = 1; }
-    Object.assign(u, { lift: PODIUM_H[i], yawT: 0, d: null, cheer: true });
+    Object.assign(u, { lift: PODIUM_H[i], yawT: 0, cheer: true });
   }
-  sync(bombs, s.bombs, b => b.id, makeBomb, (g, b) => { g.userData.t = b.t; });
+  syncBombs();
   sync(flames, s.flames, f => f + '', makeFlame);
   sync(items, s.items, ([i, k]) => i + k, makeItem);
 
@@ -1354,20 +1367,35 @@ function chatLine(e) {
 }
 const powers = p => [[ITEMS.b, p.maxBombs], [ITEMS.r, p.range], [ITEMS.s, Math.round((0.2 - p.delay) / 0.025) + 1]];
 function hud(s) {
+  // Compare small values before building the rows with their embedded potion images.
+  const key = JSON.stringify([myId, joined, s.round, s.lobby, s.firstTo, s.host, s.podium,
+    s.players.map(p => [p.id, p.name, p.color, p.look, p.alive, p.maxBombs, p.range, p.delay, p.score])]);
+  if (key !== hudKey) {
+    hudKey = key;
+    scoreboard(s);
+  }
+  for (const [i, cell] of pingCells) {
+    const { id, ping } = s.players[i];
+    const ms = id === s.host ? 0 : ping;
+    const value = /^bot[0-9]+$/.test(id) ? 'BOT' : Number.isFinite(ms) ? `${ms} ms` : '—';
+    if (cell.textContent !== value) cell.textContent = value;
+  }
+}
+function scoreboard(s) {
   const fighters = s.players.filter(p => p.alive).length;
   const head = s.lobby ? `${fighters} / 8` : `ROUND ${s.round}`, title = s.lobby ? 'THE MUSTER' : s.firstTo ? `FIRST TO ${s.firstTo}` : 'CHAMPIONS';
   if ($('roundNo').textContent !== head) $('roundNo').textContent = head;
   if ($('boardTitle').textContent !== title) $('boardTitle').textContent = title;
   const me = s.players.find(p => p.id === myId);
-  const row = (p, right) => `<div class="row${p.id === myId ? ' me' : ''}${p.alive ? '' : ' dead'}"><span class="chip" style="color:${col(p.color)}"></span><span class="n">${esc(p.name)}</span>${right}</div>`;
+  const ping = online || s.host ? `<span class="ping" title="Round trip to the ${online ? 'server' : 'host'}"></span>` : '';
+  const order = s.lobby ? s.players : [...s.players].sort((a, b) => b.score - a.score);
+  const row = (p, right) => `<div class="row${p.id === myId ? ' me' : ''}${p.alive ? '' : ' dead'}"><span class="chip" style="color:${col(p.color)}"></span><span class="n">${esc(p.name)}</span>${right}${ping}</div>`;
   const html = s.lobby
-    ? s.players.map(p => row(p, `<span class="cls">${p.id === s.host ? '⚑ ' : ''}${HEROES[p.look] ?? ''}</span>`)).join('')
-    : [...s.players].sort((a, b) => b.score - a.score).map(p => row(p, `<span class="pw">${powers(p).map(([it, v]) => `<span><img src="${it.url}">${v}</span>`).join('')}</span><span class="s">${p.score}</span>`)).join('');
+    ? order.map(p => row(p, `<span class="cls">${p.id === s.host ? '⚑ ' : ''}${HEROES[p.look] ?? ''}</span>`)).join('')
+    : order.map(p => row(p, `<span class="pw">${powers(p).map(([it, v]) => `<span><img src="${it.url}">${v}</span>`).join('')}</span><span class="s">${p.score}</span>`)).join('');
   const host = s.players.find(p => p.id === s.host);
-  const key = html + JSON.stringify([me && [me.maxBombs, me.range, me.delay, me.alive], s.round, s.lobby, s.firstTo, host?.name, joined]);
-  if (key === hudHtml) return;
-  hudHtml = key;
   $('rows').innerHTML = html || '<div class="row">Waiting for players…</div>';
+  pingCells = Array.from($('rows').querySelectorAll('.ping'), (cell, i) => [s.players.indexOf(order[i]), cell]);
   if (s.lobby) {
     const room = new URLSearchParams(location.search).get('room');
     $('musterRoom').textContent = `⚑ WAR PARTY${room ? ` · ${room.toUpperCase()}` : ''} ⚑`;
@@ -1407,11 +1435,17 @@ function notice(small, big, text) {
   $('soloLink').href = location.pathname;
   $('notice').hidden = false;
 }
-let foes = 2, firstTo = 2, mode = 'solo', send, start, party, guest = false;
+let foes = 2, firstTo = 2, mode = 'solo', send, start, party;
 if (online) $('modes').hidden = $('foes').hidden = $('invite').hidden = true;
+function received(packet) {
+  if (packet.probe != null) send({ t: 'pong', probe: packet.probe });
+  const s = expand(lastSnap, packet);
+  apply(s);
+  return s;
+}
+
 // Someone already hosts this room: stop the local arena and play in theirs.
 function joinRoom(room) {
-  guest = true;
   party = hostCtl = null;
   $('foes').hidden = $('invite').hidden = true;
   $('go').textContent = 'JOIN BATTLE';
@@ -1428,12 +1462,13 @@ function joinRoom(room) {
     const peer = new Peer();
     peer.on('open', id => {
       myId = id; // the host uses our peer id as the player id
-      conn = peer.connect(roomPeer(room), { serialization: 'json' });
+      // Each change builds on the last, so request ordered delivery. Older clients still get full snapshots.
+      conn = peer.connect(roomPeer(room), { serialization: 'json', reliable: true, metadata: { delta: 2 } });
       conn.on('open', () => { $('go').disabled = false; });
-      conn.on('data', s => {
+      conn.on('data', packet => {
         heard = performance.now();
+        const s = received(packet);
         if (!joined) status('sumStatus', 'ok', s.lobby ? `${plural(s.players.length, 'champion musters', 'champions muster')}: the battle awaits thee` : `${plural(s.players.length, 'champion battles', 'champions battle')} within: thou joinest next round`);
-        apply(s);
       });
       conn.on('close', () => fail('The host closed their game.'));
       setTimeout(() => conn.open || fail("Couldn't reach the host. A strict network may be blocking it."), 20000);
@@ -1456,12 +1491,13 @@ if (online) {
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
     if (m.t === 'hello') myId = m.id;
-    else apply(m);
+    else received(m);
   };
   ws.onclose = () => { ws.onmessage = null; notice('CONNECTION LOST', 'Disconnected', 'The server stopped answering.'); };
   start = (name, look) => ready.then(() => send({ t: 'join', name, key, look }));
 } else {
-  const game = new Game(), bots = [], guests = new Set();
+  const game = new Game(), network = new Room(game), bots = [], guests = new Set();
+  let previous;
   game.reset(); // an arena to look at behind the title screen
   send = m => game.input(myId, m);
   const allies = () => guests.size
@@ -1476,7 +1512,7 @@ if (online) {
     peer.on('disconnected', () => peer.reconnect()); // broker dropped us: games in progress keep running, new guests need it back
     peer.on('connection', c => {
       c.on('open', () => { c.heard = performance.now(); guests.add(c); allies(); });
-      c.on('data', m => { c.heard = performance.now(); game.receive(c.peer, m); });
+      c.on('data', m => { c.heard = performance.now(); network.receive(c.peer, m); });
       c.on('close', () => { guests.delete(c); game.leave(c.peer); allies(); });
     });
   }));
@@ -1498,7 +1534,11 @@ if (online) {
       document.querySelector('#modes [data-mode="host"]').click();
       $('go').disabled = false;
       status('sumStatus', 'ok', `Room <b>${linkRoom}</b> stands empty: thou art its host`);
-    }, e => e.type === 'unavailable-id' ? joinRoom(linkRoom) : status('sumStatus', 'err', `Couldn't reach the room. ${retry}`));
+    }, e => {
+      if (e.type !== 'unavailable-id') return status('sumStatus', 'err', `Couldn't reach the room. ${retry}`);
+      stopLocal();
+      joinRoom(linkRoom);
+    });
   }
   // Bots in the muster come and go like players do, so everyone sees them arrive.
   const setBots = n => {
@@ -1531,14 +1571,11 @@ if (online) {
     game.reset();
     round = 0; // so the client announces round 1
   };
-  setInterval(() => {
-    if (guest) return; // playing in someone else's room
-    for (const b of bots) botThink(game, b);
-    game.tick(1 / 30);
-    const s = game.snapshot(); // drains one-shot events, so everyone gets this same copy
-    for (const c of guests) performance.now() - c.heard > 5000 ? c.close() : c.send(s); // silent guest = closed tab
+  const stopLocal = network.start(s => {
+    broadcast(guests, previous, s, performance.now());
+    previous = s;
     apply(s);
-  }, 1000 / 30);
+  }, bots);
 }
 const pickFoes = n => {
   foes = n;
@@ -1625,9 +1662,15 @@ chatIn.addEventListener('blur', () => $('chat').classList.remove('open'));
 const KEYS = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
 const held = [];
 let dir = null;
+function dropBomb() {
+  send(motion.place(performance.now()));
+  syncBombs();
+}
 function sendDir() {
   const d = inMuster() || document.activeElement === chatIn ? null : held.at(-1) ?? padDir;
-  if (d !== dir) send({ t: 'dir', d: dir = d });
+  if (d === dir) return;
+  dir = d;
+  send(motion.direction(d, performance.now()));
 }
 addEventListener('keydown', e => {
   if (!joined || !$('notice').hidden || e.target instanceof HTMLInputElement) return;
@@ -1636,7 +1679,7 @@ addEventListener('keydown', e => {
   if (e.code === 'Enter' || e.code === 'KeyT') { e.preventDefault(); openChat(); }
   else if (d && inMuster()) { e.preventDefault(); if (!e.repeat && (d === 'left' || d === 'right')) cycleHero(d === 'left' ? -1 : 1); }
   else if (d) { e.preventDefault(); if (!held.includes(d)) held.push(d); sendDir(); }
-  else if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) send({ t: 'bomb' }); }
+  else if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) dropBomb(); }
   else if (e.code === 'KeyI') toggleParty();
   else if (e.code === 'KeyM' && master) master.gain.value = (muted = !muted) ? 0 : .6;
   else if (e.code === 'KeyN') music.toggle();
@@ -1674,7 +1717,7 @@ function padPress(i) {
     return document.querySelector('form').requestSubmit();
   }
   if (inMuster()) return i === 9 && hostCtl?.begin();
-  if (i === 0 || i === 2) send({ t: 'bomb' });
+  if (i === 0 || i === 2) dropBomb();
   else if (i === 8) toggleParty();
 }
 function pollPads() {
@@ -1803,21 +1846,13 @@ renderer.setAnimationLoop(now => {
   time += dt;
   pollPads();
 
+  const frameTime = performance.now();
   for (const g of players.values()) {
     const u = g.userData;
-    if (u.tx === undefined) continue;
-    let tx = u.tx, ty = u.ty;
-    const moving = !!u.m;
-    if (moving) { // dead-reckon between 30Hz snapshots, never past a center the server will stop at
-      const [dx, dy] = DIRV[u.m], cx = Math.round(tx), cy = Math.round(ty);
-      let ahead = Math.min(time - u.recv, .05) / u.delay;
-      const dist = Math.abs(tx - cx) + Math.abs(ty - cy) < 1e-3 ? 1 : dx > 0 ? Math.ceil(tx) - tx : dx < 0 ? tx - Math.floor(tx) : dy > 0 ? Math.ceil(ty) - ty : ty - Math.floor(ty);
-      const nx = Math.round(tx + dx * dist), ny = Math.round(ty + dy * dist);
-      if (u.d !== u.m || !walkable(nx + dx, ny + dy)) ahead = Math.min(ahead, dist);
-      tx += dx * ahead; ty += dy * ahead;
-      u.yawT = Math.atan2(dx, dy);
-    } else if (u.d && u.die < 0) u.yawT = Math.atan2(...DIRV[u.d]); // blocked (e.g. a wall): still turn to face it
-    if (Math.abs(tx - g.position.x) + Math.abs(ty - g.position.z) > 1.5) g.position.set(tx, 0, ty);
+    const { x: tx, y: ty, m, d } = motion.render(u.player, frameTime);
+    const moving = !!m && motion.playing;
+    if (!stage && u.die < 0 && (m || d)) u.yawT = Math.atan2(...DIRV[m || d]);
+    if (u.player === motion.me || Math.abs(tx - g.position.x) + Math.abs(ty - g.position.z) > 1.5) g.position.set(tx, 0, ty);
     else { const k = 1 - Math.exp(-dt * 20); g.position.x += (tx - g.position.x) * k; g.position.z += (ty - g.position.z) * k; }
     g.position.y = u.lift || 0; // standing on a podium step
     const dy = Math.atan2(Math.sin(u.yawT - u.yaw), Math.cos(u.yawT - u.yaw));
@@ -1857,7 +1892,7 @@ renderer.setAnimationLoop(now => {
       u.tag.visible = true;
       if ((u.landT -= dt) > 0) {} // let the landing play out
       else play(u, u.cheer ? 'Cheer' : moving ? 'Running_A' : 'Idle');
-      if (u.actions) u.actions.Running_A.timeScale = .2 / u.delay; // faster runners animate faster
+      if (u.actions) u.actions.Running_A.timeScale = .2 / u.player.delay; // faster runners animate faster
     }
     u.mixer?.update(dt);
     u.rig.position.y = y;

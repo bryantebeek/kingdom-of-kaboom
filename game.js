@@ -4,6 +4,7 @@ export const HEROES = 9; // character models the client has (index into its CLAS
 const COLORS = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f', '#9b59b6', '#e67e22', '#1abc9c', '#ecf0f1'];
 const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
 const OPPOSITE = { up: 'down', down: 'up', left: 'right', right: 'left' };
+const FUSE = 2.5;
 const FLAME = 0.3; // seconds a blast stays deadly
 const DROP = 0.5; // chance a crate leaves a potion behind
 export const PODIUM = [[7, 6], [6, 6], [8, 6]]; // 1st, 2nd, 3rd: mid-arena, silver on the left as the camera sees it
@@ -45,7 +46,7 @@ export class Game {
   }
   free(x, y, self) {
     return this.grid[this.idx(x, y)] === '.' && !this.bombAt(x, y)
-      && ![...this.players.values()].some(q => q !== self && q.alive && this.holds(q, x, y));
+      && ![...this.players.values()].some(q => q.id !== self?.id && q.alive && this.holds(q, x, y));
   }
 
   // A fresh wall layout per round: walls scattered at random (20-30% of tiles), no symmetry.
@@ -106,7 +107,7 @@ export class Game {
     this.grid = this.makeWalls().map(c => (c === '.' && this.rand() < 0.5 ? '+' : c));
     this.bombs = []; this.flames = []; this.items.clear(); this.overT = 0; this.msg = ''; this.round++; this.spawnT = 2; this.spawns = 0;
     [...this.players.values()].forEach((p, i) => {
-      Object.assign(p, { alive: i < SPAWNS.length, maxBombs: 1, range: 1, delay: 0.2, m: null });
+      Object.assign(p, { alive: i < SPAWNS.length, maxBombs: 1, range: 1, delay: 0.2, m: null, tap: null });
       if (!p.alive) return; // ponytail: >8 players spectate, add spawns if the team grows
       [p.x, p.y] = SPAWNS[i];
       for (const [dx, dy] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -161,15 +162,38 @@ export class Game {
   input(id, m) {
     const p = this.players.get(id);
     if (!p) return;
-    if (m.t === 'dir') p.dir = Object.hasOwn(DIRS, m.d) ? m.d : null;
+    if ((m.t === 'dir' || m.t === 'bomb') && Number.isSafeInteger(m.seq)) p.ack = m.seq;
+    if (m.t === 'dir') this.steer(p, m);
     if (m.t === 'look' && this.lobby) p.look = this.pickLook(m.look, p);
     if (m.t === 'chat') this.chat(p, m.text);
-    const x = Math.round(p.x), y = Math.round(p.y);
-    if (m.t === 'bomb' && p.alive && !this.overT && !this.lobby && !this.bombAt(x, y)
-      && this.bombs.filter(b => b.owner === id).length < p.maxBombs) {
-      this.bombs.push({ id: ++this.bombId, x, y, owner: id, t: 2.5, range: p.range });
-      this.ev.push({ e: 'place', x, y });
+    if (m.t === 'bomb' && p.alive && !this.overT && !this.lobby) {
+      const b = this.placement(p);
+      if (!b) return;
+      this.bombs.push({ ...b, id: ++this.bombId });
+      this.ev.push({ e: 'place', x: b.x, y: b.y });
     }
+  }
+
+  steer(p, input) {
+    const releasing = p.dir && input.d === null;
+    p.dir = Object.hasOwn(DIRS, input.d) ? input.d : null;
+    // Press and release can arrive in the same tick. Preserve one step from rest.
+    if (p.dir && !p.m && p.alive && !this.lobby && !this.overT) p.tap = p.dir;
+    if (!releasing || !p.m || input.stop == null || !p.alive || this.lobby || this.overT) return;
+
+    // Late release: only allow the center just behind us, within the same grace
+    // window as a turn. Never advance to a requested position or cross a blocker.
+    const x = Math.round(p.x), y = Math.round(p.y), [dx, dy] = DIRS[p.m];
+    const past = (p.x - x) * dx + (p.y - y) * dy;
+    if (past > 0 && past < 0.25 && input.stop === this.idx(x, y) && this.free(x, y, p)) {
+      p.x = x; p.y = y; p.m = null;
+    }
+  }
+
+  placement(p, bombs = this.bombs) {
+    const x = Math.round(p.x), y = Math.round(p.y);
+    if (bombs.some(b => b.x === x && b.y === y) || bombs.filter(b => b.owner === p.id).length >= p.maxBombs) return;
+    return { x, y, owner: p.id, t: FUSE, range: p.range };
   }
 
   chat(p, raw) {
@@ -214,11 +238,14 @@ export class Game {
       const atCenter = Math.abs(p.x - cx) + Math.abs(p.y - cy) < 1e-6;
       if (atCenter) {
         p.x = cx; p.y = cy;
-        p.m = p.dir && this.free(cx + DIRS[p.dir][0], cy + DIRS[p.dir][1], p) ? p.dir : null;
-        if (!p.m) return;
+        const dir = p.dir ?? p.tap;
+        p.tap = null;
+        p.m = dir && this.free(cx + DIRS[dir][0], cy + DIRS[dir][1], p) ? dir : null;
       }
+      if (!p.m) return;
       const [dx, dy] = DIRS[p.m];
       const dist = atCenter ? 1 : dx > 0 ? Math.ceil(p.x) - p.x : dx < 0 ? p.x - Math.floor(p.x) : dy > 0 ? Math.ceil(p.y) - p.y : p.y - Math.floor(p.y);
+      if (!dist) return; // a partial network position off the movement axis cannot advance
       const step = Math.min(dist, budget);
       p.x += dx * step; p.y += dy * step;
       budget -= step;
@@ -318,9 +345,9 @@ export class Game {
     return {
       round: this.round, ev, firstTo: this.firstTo, podium: this.podium, lobby: this.lobby, host: this.host,
       grid: this.grid.join(''),
-      players: [...this.players.values()].map(({ id, name, color, look, x, y, alive, score, delay, maxBombs, range, m, dir }) =>
-        ({ id, name, color, look, x: +x.toFixed(3), y: +y.toFixed(3), alive, score, delay, maxBombs, range, m, d: dir })),
-      bombs: this.bombs.map(({ id, x, y, t }) => ({ id, x, y, t: Math.round(t * 100) / 100 })),
+      players: [...this.players.values()].map(({ id, name, color, look, x, y, alive, score, delay, maxBombs, range, m, dir, ack = 0, ping = null }) =>
+        ({ id, name, color, look, x: +x.toFixed(3), y: +y.toFixed(3), alive, score, delay, maxBombs, range, m, d: dir, ack, ping })),
+      bombs: this.bombs.map(({ id, owner, x, y, t }) => ({ id, owner, x, y, t: Math.round(t * 100) / 100 })),
       flames: this.flames.map(f => [f.x, f.y]),
       items: [...this.items],
       msg: this.overT > 0 ? this.msg : '',
@@ -374,7 +401,7 @@ export function botThink(game, id) {
     return game.blast(b).some(n => game.grid[n] === '+' || enemies.has(n));
   };
   const canEscape = k => {
-    const bomb = { x: k % W, y: Math.floor(k / W), range: p.range, t: 2.5 };
+    const bomb = { x: k % W, y: Math.floor(k / W), range: p.range, t: FUSE };
     const future = game.danger([bomb]), seen = reach(passable(future));
     return !!nearest(seen, n => !future.has(n) && seen.get(n).d / speed < 2);
   };

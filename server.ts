@@ -1,6 +1,8 @@
 import { Game } from './game.js'; // same rules the browser runs locally; this server is only needed for ?online
+import { Room } from './net.js';
 
 const game = new Game();
+const room = new Room(game);
 game.reset(); // crates behind the title screen
 let nextId = 1;
 
@@ -10,7 +12,7 @@ const server = Bun.serve<{ id: string }>({
   fetch(req, server) {
     if (server.upgrade(req, { data: { id: String(nextId++) } })) return;
     const path = new URL(req.url).pathname;
-    if (/^\/(game\.js|assets\/[\w-]+\.(glb|png))$/.test(path)) return new Response(Bun.file(import.meta.dir + path));
+    if (/^\/((game|net)\.js|assets\/[\w-]+\.(glb|png))$/.test(path)) return new Response(Bun.file(import.meta.dir + path));
     return new Response(Bun.file(import.meta.dir + '/index.html'));
   },
   websocket: {
@@ -21,15 +23,12 @@ const server = Bun.serve<{ id: string }>({
     message(ws, raw) {
       let m;
       try { m = JSON.parse(String(raw)); } catch { return; }
-      game.receive(ws.data.id, m);
+      room.receive(ws.data.id, m);
     },
     close(ws) { game.leave(ws.data.id); },
   },
 });
 
-setInterval(() => {
-  game.tick(1 / 30);
-  server.publish('game', JSON.stringify(game.snapshot()));
-}, 1000 / 30);
+room.start(s => server.publish('game', JSON.stringify(s)));
 
 console.log(`Bomberman on http://localhost:${server.port}`);

@@ -217,7 +217,9 @@ test('war party lobby: heroes line up, pick free looks, then the host starts the
   const g = new Game();
   g.join('h', 'Host', 'h', 3);
   g.gather();
+  g.rand = () => 0.25; // A's fallback must leave hero 5 free for B
   g.receive('a', { t: 'join', name: 'A', look: 3 }); // taken: gets another
+  g.rand = Math.random;
   g.receive('b', { t: 'join', name: 'B', look: 5 });
   const [h, a, b] = g.players.values();
   expect([h.look, b.look]).toEqual([3, 5]);
