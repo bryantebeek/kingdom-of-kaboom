@@ -2,8 +2,16 @@ export const W = 15, H = 13;
 const SPAWNS = [[1, 1], [13, 11], [13, 1], [1, 11], [7, 1], [7, 11], [1, 5], [13, 5]];
 export const HEROES = 9; // character models the client has (index into its CLASSES)
 const COLORS = ['#e74c3c', '#3498db', '#2ecc71', '#f1c40f', '#9b59b6', '#e67e22', '#1abc9c', '#ecf0f1'];
-const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
+export const DIRS = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
 const OPPOSITE = { up: 'down', down: 'up', left: 'right', right: 'left' };
+export const TICK = 1 / 30; // seconds
+export const GRACE = 0.25; // tiles past a center where a turn or release still counts
+// Cover one tick even at top speed (snapshots round to .001 tiles).
+// Remote prediction can be another half tick out of phase with the host.
+function grace(p) {
+  const phase = Math.min(TICK, (p.ping ?? 0) / 1000) / 2;
+  return Math.max(GRACE + phase / p.delay, TICK / p.delay + 0.0005);
+}
 const FUSE = 2.5;
 const FLAME = 0.3; // seconds a blast stays deadly
 const DROP = 0.5; // chance a crate leaves a potion behind
@@ -11,7 +19,7 @@ export const PODIUM = [[7, 6], [6, 6], [8, 6]]; // 1st, 2nd, 3rd: mid-arena, sil
 const LINEUP = 1.4; // tiles between heroes standing in the lobby
 const CHAT_GAP = 0.5; // seconds a player must wait between chat lines
 
-// Player: { id, name, color, x, y, alive, maxBombs, range, delay, dir, m, score }
+// Player: { id, name, color, x, y, alive, maxBombs, range, delay, dir, alt, m, score }
 // x/y are floats: players glide between tile centers, `m` is the current glide direction.
 
 export class Game {
@@ -177,17 +185,26 @@ export class Game {
   steer(p, input) {
     const releasing = p.dir && input.d === null;
     p.dir = Object.hasOwn(DIRS, input.d) ? input.d : null;
-    // Press and release can arrive in the same tick. Preserve one step from rest.
-    if (p.dir && !p.m && p.alive && !this.lobby && !this.overT) p.tap = p.dir;
-    if (!releasing || !p.m || input.stop == null || !p.alive || this.lobby || this.overT) return;
+    p.alt = p.dir && Object.hasOwn(DIRS, input.alt) && input.alt !== OPPOSITE[p.dir] ? input.alt : null;
+    if (!p.alive || this.lobby || this.overT) return;
+    if (!p.m) {
+      // Press and release can arrive in the same tick. Preserve one step from rest.
+      if (p.dir) p.tap = p.dir;
+      return;
+    }
 
-    // Late release: only allow the center just behind us, within the same grace
-    // window as a turn. Never advance to a requested position or cross a blocker.
+    // Only correct to the center just behind us, never ahead or across a blocker.
     const x = Math.round(p.x), y = Math.round(p.y), [dx, dy] = DIRS[p.m];
     const past = (p.x - x) * dx + (p.y - y) * dy;
-    if (past > 0 && past < 0.25 && input.stop === this.idx(x, y) && this.free(x, y, p)) {
-      p.x = x; p.y = y; p.m = null;
+    if (past <= 0 || past >= grace(p)) return;
+    if (releasing) {
+      if (input.stop !== this.idx(x, y) || !this.free(x, y, p)) return;
+    } else {
+      if (!p.dir || p.dir === p.m || p.dir === OPPOSITE[p.m]) return;
+      if (input.turn != null && input.turn !== this.idx(x, y)) return;
+      if (!this.free(x + DIRS[p.dir][0], y + DIRS[p.dir][1], p)) return;
     }
+    p.x = x; p.y = y; p.m = null; p.tap = p.dir;
   }
 
   placement(p, bombs = this.bombs) {
@@ -229,18 +246,15 @@ export class Game {
     let budget = dt / p.delay;
     while (budget > 1e-9) {
       if (p.m && p.dir === OPPOSITE[p.m]) p.m = p.dir;
-      if (p.m && p.dir && p.dir !== p.m) { // late turn: snap back if we only just passed a center
-        const bx = DIRS[p.m][0] > 0 ? Math.floor(p.x) : DIRS[p.m][0] < 0 ? Math.ceil(p.x) : p.x;
-        const by = DIRS[p.m][1] > 0 ? Math.floor(p.y) : DIRS[p.m][1] < 0 ? Math.ceil(p.y) : p.y;
-        if (Math.abs(p.x - bx) + Math.abs(p.y - by) < 0.25 && this.free(bx + DIRS[p.dir][0], by + DIRS[p.dir][1], p)) { p.x = bx; p.y = by; }
-      }
       const cx = Math.round(p.x), cy = Math.round(p.y);
       const atCenter = Math.abs(p.x - cx) + Math.abs(p.y - cy) < 1e-6;
       if (atCenter) {
         p.x = cx; p.y = cy;
+        // While two directions are held, run along the wall until the turn opens.
+        const open = dir => dir && this.free(cx + DIRS[dir][0], cy + DIRS[dir][1], p);
         const dir = p.dir ?? p.tap;
         p.tap = null;
-        p.m = dir && this.free(cx + DIRS[dir][0], cy + DIRS[dir][1], p) ? dir : null;
+        p.m = open(dir) ? dir : open(p.alt) ? p.alt : null;
       }
       if (!p.m) return;
       const [dx, dy] = DIRS[p.m];
@@ -345,8 +359,8 @@ export class Game {
     return {
       round: this.round, ev, firstTo: this.firstTo, podium: this.podium, lobby: this.lobby, host: this.host,
       grid: this.grid.join(''),
-      players: [...this.players.values()].map(({ id, name, color, look, x, y, alive, score, delay, maxBombs, range, m, dir, ack = 0, ping = null }) =>
-        ({ id, name, color, look, x: +x.toFixed(3), y: +y.toFixed(3), alive, score, delay, maxBombs, range, m, d: dir, ack, ping })),
+      players: [...this.players.values()].map(({ id, name, color, look, x, y, alive, score, delay, maxBombs, range, m, dir, alt = null, ack = 0, ping = null }) =>
+        ({ id, name, color, look, x: +x.toFixed(3), y: +y.toFixed(3), alive, score, delay, maxBombs, range, m, d: dir, alt, ack, ping })),
       bombs: this.bombs.map(({ id, owner, x, y, t }) => ({ id, owner, x, y, t: Math.round(t * 100) / 100 })),
       flames: this.flames.map(f => [f.x, f.y]),
       items: [...this.items],
@@ -363,11 +377,11 @@ export function botThink(game, id) {
   const p = game.players.get(id);
   if (!p?.alive || game.overT || game.lobby) return;
   const [mx, my] = p.m ? DIRS[p.m] : [0, 0];
-  // Plan from where a turn would actually happen: move() snaps a turn back to the center we just
-  // left while we're within 0.25 of it, otherwise it happens at the center we're heading into.
+  // Plan from where a turn would actually happen: steer() snaps a turn back to the center we just
+  // left within the grace window, otherwise it happens at the center we're heading into.
   const bx = mx > 0 ? Math.floor(p.x) : mx < 0 ? Math.ceil(p.x) : Math.round(p.x);
   const by = my > 0 ? Math.floor(p.y) : my < 0 ? Math.ceil(p.y) : Math.round(p.y);
-  const back = Math.abs(p.x - bx) + Math.abs(p.y - by) < 0.25;
+  const back = Math.abs(p.x - bx) + Math.abs(p.y - by) < grace(p);
   const sx = back ? bx : mx > 0 ? Math.ceil(p.x) : mx < 0 ? Math.floor(p.x) : bx;
   const sy = back ? by : my > 0 ? Math.ceil(p.y) : my < 0 ? Math.floor(p.y) : by;
   const start = game.idx(sx, sy), speed = 1 / p.delay;

@@ -1,6 +1,6 @@
-import { Game, botThink } from './game.js';
+import { Game, TICK, DIRS, GRACE, botThink } from './game.js';
 
-const STEP = 1000 / 30;
+const STEP = 1000 * TICK;
 
 // The room and the optional WebSocket server measure round trips on their own clocks.
 export class Room {
@@ -110,18 +110,24 @@ export class Motion {
   previews = [];
   seq = 0;
 
-  direction(d, now) {
-    const input = { t: 'dir', d, seq: ++this.seq };
+  direction(d, now, alt = null) {
+    const input = { t: 'dir', d, alt, seq: ++this.seq };
     if (this.me) {
-      if (d === null) {
-        // The player releases against the position on screen, including any correction.
-        const { x, y, m } = this.render(this.me, now);
-        if (m) input.stop = this.world.idx(
-          m === 'left' ? Math.floor(x) : m === 'right' ? Math.ceil(x) : Math.round(x),
-          m === 'up' ? Math.floor(y) : m === 'down' ? Math.ceil(y) : Math.round(y),
-        );
+      const before = this.render(this.me, now);
+      const { x, y, m } = before;
+      const cx = Math.round(x), cy = Math.round(y), center = this.world.idx(cx, cy);
+      if (d && before.d !== d) this.origin = center;
+      if (m) {
+        // Keep the intended intersection stable when replaying against newer
+        // snapshots. A tap should still carry us out of the starting tile.
+        const [dx, dy] = DIRS[m];
+        const past = (x - cx) * dx + (y - cy) * dy;
+        const target = past < GRACE ? center : this.world.idx(cx + dx, cy + dy);
+        if (!d && target !== this.origin) input.stop = target;
+        if (d) input.turn = target;
       }
       this.pending.push({ ...input, at: now });
+      this.correct(before, now);
     }
     return input;
   }
@@ -150,24 +156,28 @@ export class Motion {
     this.me = this.playing && me?.alive && me.ack != null ? me : null;
     if (!this.me || this.round !== s.round) {
       this.pending.length = this.previews.length = 0;
+      this.origin = null;
     } else {
       this.pending = this.pending.filter(input => input.seq > me.ack);
       this.previews = this.previews.filter(b => b.seq > me.ack && !this.world.bombAt(b.x, b.y));
     }
     this.round = s.round;
     this.correction = null;
-    if (before && this.me) {
-      const after = this.pose(me, now);
-      const x = before.x - after.x, y = before.y - after.y;
-      if (Math.abs(x) + Math.abs(y) < 1.5) this.correction = { x, y };
-    }
+    if (before && this.me) this.correct(before, now);
   }
 
-  // Smooth the difference introduced by a host update, leaving new inputs immediate.
+  // Ease out positional adjustments from host updates and late turns/stops.
+  // The new direction still takes effect immediately.
+  correct(before, now) {
+    const after = this.pose(this.me, now);
+    const x = before.x - after.x, y = before.y - after.y;
+    this.correction = Math.abs(x) + Math.abs(y) < 1.5 ? { x, y, at: now } : null;
+  }
+
   render(p, now) {
     const q = this.pose(p, now);
     if (p === this.me && this.correction) {
-      const k = Math.exp(-(now - this.received) / 65);
+      const k = Math.exp(-(now - this.correction.at) / 65);
       q.x += this.correction.x * k;
       q.y += this.correction.y * k;
     }

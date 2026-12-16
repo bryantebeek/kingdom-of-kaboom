@@ -264,7 +264,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { Room, Motion, broadcast, expand } from './net.js';
-import { Game, PODIUM } from './game.js';
+import { Game, PODIUM, DIRS } from './game.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 
@@ -1209,12 +1209,11 @@ function sync(map, list, key, make, update) {
 }
 const walls = new Map(), crates = new Map(), players = new Map(), bombs = new Map(), flames = new Map(), items = new Map();
 const tmpV = new THREE.Vector3();
-const DIRV = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
 const motion = new Motion();
 // Death_A falls backwards: face so the tile behind is open floor, not a wall or crate.
 function fallFacing(x, y, yaw) {
   const tx = Math.round(x), ty = Math.round(y);
-  const opts = Object.values(DIRV).map(([dx, dy]) => ({ yaw: Math.atan2(dx, dy), free: lastSnap.grid[(ty - dy) * W + tx - dx] === '.' }));
+  const opts = Object.values(DIRS).map(([dx, dy]) => ({ yaw: Math.atan2(dx, dy), free: lastSnap.grid[(ty - dy) * W + tx - dx] === '.' }));
   const keep = opts.find(o => o.free && Math.abs(Math.atan2(Math.sin(o.yaw - yaw), Math.cos(o.yaw - yaw))) < .1);
   return (keep ?? opts.find(o => o.free))?.yaw ?? yaw;
 }
@@ -1661,16 +1660,19 @@ chatIn.addEventListener('blur', () => $('chat').classList.remove('open'));
 
 const KEYS = { ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down', ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right' };
 const held = [];
-let dir = null;
+let dir = null, alt = null;
 function dropBomb() {
   send(motion.place(performance.now()));
   syncBombs();
 }
 function sendDir() {
-  const d = inMuster() || document.activeElement === chatIn ? null : held.at(-1) ?? padDir;
-  if (d === dir) return;
-  dir = d;
-  send(motion.direction(d, performance.now()));
+  const playing = !inMuster() && document.activeElement !== chatIn;
+  const keys = held.length ? held : padHeld;
+  const d = playing ? keys.at(-1) ?? padDir : null;
+  const other = playing ? keys.at(-2) ?? null : null;
+  if (d === dir && other === alt) return;
+  dir = d; alt = other;
+  send(motion.direction(d, performance.now(), other));
 }
 addEventListener('keydown', e => {
   if (!joined || !$('notice').hidden || e.target instanceof HTMLInputElement) return;
@@ -1693,6 +1695,7 @@ addEventListener('blur', () => { held.length = 0; sendDir(); });
 // ---------- gamepads (standard mapping): stick or d-pad moves, A/X bomb, Back opens the war party, Start starts ----------
 // Menus: left/right (or LB/RB) picks a hero, up/down switches mode, A or Start goes to battle.
 const PAD_NAMES = ['Sir Fuse', 'Lady Kaboom', 'Boomhilda', 'Sir Blastalot', 'Wickmund', 'Dame Ember'];
+const padHeld = [], dpad = ['up', 'down', 'left', 'right'];
 let padDir = null, padNav = null, padWas = new Set();
 // Only real controllers: Linux also exposes things like virtual mice and Stream Deck plugins as joysticks,
 // whose axes and buttons would steer and click on their own. 'standard' means the browser knows the layout.
@@ -1724,11 +1727,17 @@ function pollPads() {
   let d = null;
   const down = new Set();
   for (const gp of pads()) {
-    const b = i => gp.buttons[i]?.pressed, [ax = 0, ay = 0] = gp.axes;
-    d ??= b(12) ? 'up' : b(13) ? 'down' : b(14) ? 'left' : b(15) ? 'right'
-      : Math.hypot(ax, ay) < .5 ? null : Math.abs(ax) > Math.abs(ay) ? (ax < 0 ? 'left' : 'right') : ay < 0 ? 'up' : 'down';
-    gp.buttons.forEach((x, i) => { if (x.pressed && (i < 12 || i > 15)) down.add(i); });
+    const [ax = 0, ay = 0] = gp.axes;
+    if (Math.hypot(ax, ay) >= .5) d ??= Math.abs(ax) > Math.abs(ay) ? (ax < 0 ? 'left' : 'right') : ay < 0 ? 'up' : 'down';
+    gp.buttons.forEach((x, i) => { if (x.pressed) down.add(i); });
   }
+  dpad.forEach((key, i) => {
+    const index = padHeld.indexOf(key);
+    if (down.delete(i + 12)) {
+      if (index < 0) padHeld.push(key);
+    } else if (index >= 0) padHeld.splice(index, 1);
+  });
+  d = padHeld.at(-1) ?? d;
   for (const i of down) if (!padWas.has(i)) padPress(i);
   padWas = down;
   if (d !== padNav) { padNav = d; if (d) { document.body.classList.add('pad'); padStep(d); } } // menus move one step per push
@@ -1851,7 +1860,7 @@ renderer.setAnimationLoop(now => {
     const u = g.userData;
     const { x: tx, y: ty, m, d } = motion.render(u.player, frameTime);
     const moving = !!m && motion.playing;
-    if (!stage && u.die < 0 && (m || d)) u.yawT = Math.atan2(...DIRV[m || d]);
+    if (!stage && u.die < 0 && (m || d)) u.yawT = Math.atan2(...DIRS[m || d]);
     if (u.player === motion.me || Math.abs(tx - g.position.x) + Math.abs(ty - g.position.z) > 1.5) g.position.set(tx, 0, ty);
     else { const k = 1 - Math.exp(-dt * 20); g.position.x += (tx - g.position.x) * k; g.position.z += (ty - g.position.z) * k; }
     g.position.y = u.lift || 0; // standing on a podium step

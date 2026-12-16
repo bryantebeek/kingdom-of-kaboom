@@ -265,3 +265,76 @@ test('release uses the visible center even if the latest host update has gone pa
   game.tick(1 / 30);
   expect(p.x).toBe(7);
 });
+
+test('releasing just past a center settles there without snapping or cancelling a short tap', () => {
+  const game = new Game(), motion = new Motion();
+  game.join('a', 'A');
+  game.clear();
+  const p = game.players.get('a');
+  motion.sync(game.snapshot(), 'a', 0);
+  game.input('a', motion.direction('right', 0));
+  game.tick(0.02);
+  game.input('a', motion.direction(null, 20));
+  const tick = i => {
+    game.tick(1 / 30);
+    motion.sync(game.snapshot(), 'a', 20 + i * 1000 / 30);
+  };
+  for (let i = 1; i <= 8; i++) tick(i);
+  expect(p.x).toBe(2);
+
+  game.input('a', motion.direction('right', 20 + 8 * 1000 / 30));
+  for (let i = 9; i <= 15; i++) tick(i);
+  const x = motion.render(motion.me, 520).x;
+  expect(x).toBeGreaterThan(3);
+  game.input('a', motion.direction(null, 520));
+  expect(motion.render(motion.me, 520).x).toBeCloseTo(x);
+  expect(motion.render(motion.me, 536).x).toBeLessThan(x);
+  tick(16);
+  expect([p.x, p.m]).toEqual([3, null]);
+});
+
+test('fast turns use the visible intersection even when the host is a tick out of phase', () => {
+  for (const [visible, expected] of [[4.15, 4], [4.45, 5]]) {
+    const game = new Game(), motion = new Motion();
+    game.join('a', 'A');
+    game.clear();
+    const p = game.players.get('a');
+    Object.assign(p, { x: visible, y: 1, dir: 'right', m: 'right', delay: 0.1 });
+    motion.sync(game.snapshot(), 'a', 0);
+    const turn = motion.direction('down', 0);
+    const frame = motion.render(motion.me, 10);
+    // Ten milliseconds of running covers 0.1 tiles. Allow a small correction.
+    expect(Math.hypot(frame.x - visible, frame.y - 1)).toBeLessThan(0.12);
+    p.x = 4 + 1 / 3;
+    game.input('a', turn);
+    game.tick(0.1);
+    expect(p.x).toBe(expected);
+    expect(p.y).toBeGreaterThan(1);
+    expect(motion.pose(motion.me, 100).x).toBe(expected);
+  }
+});
+
+test('holding forward takes the first open turn on both host and client, releasing forward stops at the wall', () => {
+  for (const hold of [true, false]) {
+    const game = new Game(), motion = new Motion();
+    game.join('a', 'A');
+    game.clear();
+    game.grid[game.idx(1, 2)] = '#';
+    game.grid[game.idx(2, 2)] = '+';
+    const p = game.players.get('a');
+    p.delay = 0.1;
+    motion.sync(game.snapshot(), 'a', 0);
+    game.input('a', motion.direction('right', 0));
+    game.tick(0.06);
+    game.input('a', motion.direction('down', 60, 'right'));
+    if (!hold) game.input('a', motion.direction('down', 70));
+    game.tick(0.04);
+    motion.sync(wire(game.snapshot()), 'a', 100);
+    const predicted = motion.pose(motion.me, 250);
+    game.tick(0.15);
+    expect(p.x).toBe(hold ? 3 : 2);
+    expect(p.y).toBeCloseTo(hold ? 1.5 : 1);
+    expect(predicted.x).toBeCloseTo(p.x);
+    expect(predicted.y).toBeCloseTo(p.y);
+  }
+});
